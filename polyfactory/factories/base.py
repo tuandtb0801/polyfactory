@@ -98,7 +98,8 @@ F = TypeVar("F", bound="BaseFactory[Any]")
 
 
 class BuildContext(TypedDict):
-    seen_models: set[type]
+    # The models and recursive type aliases that are being built.
+    seen_models: set[Any]
     # Each factory's ``get_provider_map()``, built once per build rather than once per field.
     provider_maps: dict[type, dict[Any, Callable[[], Any]]]
 
@@ -780,15 +781,12 @@ class BaseFactory(ABC, Generic[T]):
         if not field_meta.required and create_random_boolean(cls.__random__):
             return Null
 
+        build_context = cls._get_field_context(field_meta, build_context)
+
         # Comes first, as a union's children carry its constraints.
         field_type = field_meta.type
         if is_union(field_type) and field_meta.children:
-            seen_models = build_context["seen_models"]
-            children = [
-                child
-                for child in map(cls._resolve_field_meta, field_meta.children)
-                if child.type not in seen_models and not cls.is_ignored_type(child.annotation)
-            ]
+            children = cls._get_union_members(field_meta, build_context)
             # Either the field is optional, as `None` is not one of the children, or there is nothing left to build.
             if not children:
                 return None
@@ -901,7 +899,9 @@ class BaseFactory(ABC, Generic[T]):
             return
 
         field_meta = cls._resolve_field_meta(field_meta)
-        members = cls._get_union_members_to_cover(field_meta)
+        build_context = cls._get_build_context(build_context)
+        build_context = cls._get_field_context(field_meta, build_context)
+        members = cls._get_union_members_to_cover(field_meta, build_context)
         if members is not None:
             for member in members:
                 if member is None:
@@ -958,7 +958,9 @@ class BaseFactory(ABC, Generic[T]):
                 )
 
     @classmethod
-    def _get_union_members_to_cover(cls, field_meta: FieldMeta) -> list[FieldMeta | None] | None:
+    def _get_union_members_to_cover(
+        cls, field_meta: FieldMeta, build_context: BuildContext
+    ) -> list[FieldMeta | None] | None:
         """Return a union field's members to cover one by one, each from its own field meta, in the order written.
 
         ``FieldMeta.from_type`` and the pydantic integrations build a union's children from its type args other than
@@ -967,7 +969,7 @@ class BaseFactory(ABC, Generic[T]):
         :param field_meta: FieldMeta instance.
 
         :returns: The members, with ``None`` for ``None`` - or ``None`` to cover the field as a whole, if it is not a
-            union or if its children don't line up with its members. Ignored types are left out.
+            union or if its children don't line up with its members.
         """
         annotation, children = field_meta.type, field_meta.children or []
         if not is_union(annotation):
@@ -975,12 +977,37 @@ class BaseFactory(ABC, Generic[T]):
         args = get_args(annotation)
         if not children or len(children) != sum(arg is not NoneType for arg in args):
             return None
-        members: list[FieldMeta | None] = list(children)
+        members: list[FieldMeta | None] = list(cls._get_union_members(field_meta, build_context))
         if NoneType in args:
             members.insert(args.index(NoneType), None)
-        members = [member for member in members if member is None or not cls.is_ignored_type(member.annotation)]
-        # Coverage needs at least one value, so give `None` if every member is ignored, as `build` does.
+        # Coverage needs at least one value, so give `None` if every member is left out, as `build` does.
         return members or [None]
+
+    @classmethod
+    def _get_field_context(cls, field_meta: FieldMeta, build_context: BuildContext) -> BuildContext:
+        """Get the build context for a field, with the types that can't be built again inside it."""
+        seen_models = build_context["seen_models"]
+        if alias := field_meta.recursive_alias:
+            if not field_meta.can_build(set()):
+                msg = f"The type of field '{field_meta.name}' always contains itself: {field_meta.type}"
+                raise ParameterException(msg)
+            seen_models = seen_models | {alias}
+        return {**build_context, "seen_models": seen_models}
+
+    @classmethod
+    def _get_union_members(cls, field_meta: FieldMeta, build_context: BuildContext) -> list[FieldMeta]:
+        """Get the members of a union that aren't ignored, and don't need a type that is being built already."""
+        return [
+            member
+            for member in map(cls._resolve_field_meta, field_meta.children or ())
+            if member.can_build(build_context["seen_models"]) and not cls.is_ignored_type(member.annotation)
+        ]
+
+    @classmethod
+    def _should_be_empty(cls, field_meta: FieldMeta, build_context: BuildContext | None) -> bool:
+        """Whether to leave a collection empty, as its items need a type that is being built already."""
+        seen_models = cls._get_build_context(build_context)["seen_models"]
+        return any(not child.can_build(seen_models) for child in field_meta.children or ())
 
     @classmethod
     def _resolve_field_meta(cls, field_meta: FieldMeta) -> FieldMeta:
